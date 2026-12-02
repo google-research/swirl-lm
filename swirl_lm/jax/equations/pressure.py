@@ -143,7 +143,7 @@ class Pressure:
       params: parameters_lib.SwirlLMParameters,
       thermodynamics: thermodynamics_manager.ThermodynamicsManager,
       solver_option: poisson_solver_pb2.PoissonSolver | None = None,
-      num_d_rho_filter: int = _DEFAULT_NUM_D_RHO_FILTER,
+      num_d_rho_filter: int | None = None,
   ):
     """Initializes the pressure library.
 
@@ -153,7 +153,8 @@ class Pressure:
         in flow-dependent pressure BCs.
       solver_option: The Poisson solver configuration proto. If None, uses a
         default CG solver.
-      num_d_rho_filter: Number of density difference filter applications.
+      num_d_rho_filter: Number of density difference filter applications. If
+        None, `pressure.num_d_rho_filter` from the configuration, as in TF.
     """
     self._params = params
     self._kernel_op = params.kernel_op
@@ -176,6 +177,12 @@ class Pressure:
         self._solver_option,
         use_stretched_grid=tuple(params.use_stretched_grid),
     )
+    if num_d_rho_filter is None:
+      num_d_rho_filter = (
+          params.pressure.num_d_rho_filter
+          if params.pressure is not None
+          else _DEFAULT_NUM_D_RHO_FILTER
+      )
     self._num_d_rho_filter = num_d_rho_filter
 
     # Pre-register filter kernels used by drho filtering so that

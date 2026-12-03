@@ -98,6 +98,7 @@ operates on single-device 3D arrays using JAX operations.
 # `fast_diagonalization_solver` on constant-coefficient grids.
 
 import functools
+import math
 from typing import Callable, NamedTuple
 
 import jax
@@ -141,13 +142,73 @@ def _interior_diagonal(
   Returns:
     The diagonal entry, as a scalar.
   """
-  # TODO: The impulse is float32 regardless of the field's dtype; take
-  # the dtype from the caller. The probe also runs on every `solve` (once per
-  # level, at fine-grid cost because the operators are nested); compute the
-  # diagonal once, or analytically from assembled stencils.
   centre = tuple(extent // 2 for extent in shape)
   impulse = jnp.zeros(shape, jnp.float32).at[centre].set(1.0)
   return operator(impulse)[centre]
+
+
+def _level_diagonals(
+    plan: list[tuple[int, ...]], spacings: tuple[float, ...]
+) -> list[float]:
+  """The interior diagonal of every level's operator, finest first.
+
+  The fine operator is a sum of one second difference per axis and every
+  transfer acts on one axis, so level k's operator is
+  `sum_a L_a^k (x) M_b^k (x) M_c^k` with `L^k = R L^(k-1) P`,
+  `M^k = R M^(k-1) P` and `M^0 = I`, and its interior diagonal is
+  `sum_a L_a^k[i, i] prod_(b != a) M_b^k[i, i]`. Each 1D factor is probed on
+  a periodic grid, where every row is interior, at trace time: this costs no
+  device work and no collective.
+
+  Args:
+    plan: The axes halved at each coarsening, from `_coarsening_plan`.
+    spacings: The fine grid spacing along each array axis.
+
+  Returns:
+    One diagonal per level, `len(plan) + 1` of them.
+  """
+
+  def periodic(u, axis):
+    return u[_last(u, axis)], u[_first(axis)]
+
+  def second_difference(h):
+    return lambda u: (jnp.roll(u, -1) - 2.0 * u + jnp.roll(u, 1)) / h**2
+
+  # Per axis: the stiffness factor, the mass factor, and a length that leaves
+  # the coarsest factor `_MIN_COARSEST_EXTENT` cells, wider than its stencil.
+  factors = [
+      [
+          second_difference(h),
+          lambda u: u,
+          _MIN_COARSEST_EXTENT * 2 ** sum(axis in axes for axes in plan),
+      ]
+      for axis, h in enumerate(spacings)
+  ]
+  coarsen = functools.partial(_coarsen_operator, exchange=periodic, axes=(0,))
+  diagonals = []
+  with jax.ensure_compile_time_eval():
+    for axes in (*plan, ()):
+      stiffness, mass = zip(*(
+          (
+              float(_interior_diagonal(stiffness_op, (length,))),
+              float(_interior_diagonal(mass_op, (length,))),
+          )
+          for stiffness_op, mass_op, length in factors
+      ))
+      diagonals.append(
+          sum(
+              stiffness[a] * math.prod(mass[:a] + mass[a + 1 :])
+              for a in range(len(factors))
+          )
+      )
+      for axis in axes:
+        stiffness_op, mass_op, length = factors[axis]
+        factors[axis] = [
+            functools.partial(coarsen, fine_operator=stiffness_op),
+            functools.partial(coarsen, fine_operator=mass_op),
+            length // 2,
+        ]
+  return diagonals
 
 
 def _scoped(name: str, fn):
@@ -174,7 +235,7 @@ def _smooth(
     u: The current iterate.
     b: The right hand side.
     operator: The linear operator at this level.
-    diagonal: Its diagonal entry, from `_interior_diagonal`.
+    diagonal: Its diagonal entry, from `_level_diagonals`.
     weight: The damping factor; 2/3 is the usual choice.
     n_smooth: How many sweeps.
 
@@ -188,8 +249,8 @@ def _smooth(
   # do uniform quasi-two-dimensional grids once two levels halve the long axes
   # alone (`test_quasi_two_dimensional_grid_converges`; on 32 x 32 x 4 a weight
   # of 0.4 converges and 0.5 does not). Scale the weight per level by a bound
-  # on the spectrum, e.g. the Gershgorin bound `||A e||_1 / |a_ii|` read from
-  # the same probe as `_interior_diagonal` (exactly 2 on the fine grid, so
+  # on the spectrum, e.g. the Gershgorin bound `||A e||_1 / |a_ii|` from the
+  # same 1D factors as `_level_diagonals` (exactly 2 on the fine grid, so
   # `weight * 2 / bound` leaves it unchanged there), or switch to a Chebyshev
   # smoother.
 
@@ -466,10 +527,8 @@ def _prolongate(
 _MIN_COARSEST_EXTENT = 8
 
 # The smallest a per-core block may become. Two cells would be enough for the
-# transfers, which only de-interleave with stride two, but not for
-# `_interior_diagonal`: every device probes its own local center, so the
-# probes sit one block apart, and the Galerkin operator reaches two cells. At
-# four the supports touch while the readback points stay clear of each other.
+# transfers, which only de-interleave with stride two; lowering it to that is
+# untested, and changes the coarsening plan on narrow partitions.
 _MIN_PER_CORE_EXTENT = 4
 
 # TODO: 5 coarsenings diverges, need to investigate.
@@ -488,7 +547,7 @@ class _Level(NamedTuple):
 
   shape: tuple[int, ...]
   operator: Callable[[jnp.ndarray], jnp.ndarray]
-  diagonal: jnp.ndarray
+  diagonal: float
   # The axes halved between this level and the next, empty on the coarsest.
   # Recorded forwards because that is the direction every reader needs: the
   # same tuple is bound into the next level's Galerkin operator and used by
@@ -515,9 +574,7 @@ def _coarsenable_axes(
   resolution while the others are halved.
 
   The coarsest shape bounds the **global** extent to accommodate the
-  five-point Galerkin stencil. `_MIN_PER_CORE_EXTENT` bounds the local block,
-  because `_interior_diagonal` probes each device's own centre and the probes
-  have to stay clear of one another.
+  five-point Galerkin stencil. `_MIN_PER_CORE_EXTENT` bounds the local block.
 
   `shape`, `cores` and `coarsest` must be in the same axis order, and the
   returned indices are in that order. Whether the result is empty does not
@@ -790,7 +847,12 @@ class MultigridSolver(base_poisson_solver.PoissonSolver):
         )
     )
 
-  def _hierarchy(self, shape: tuple[int, ...], fine_operator):
+  def _hierarchy(
+      self,
+      shape: tuple[int, ...],
+      fine_operator,
+      spacings: tuple[float, ...],
+  ):
     """Builds the operator for every level, coarsest last.
 
     The coarse operators are Galerkin, `A_coarse = R A_fine P`, rather than
@@ -807,20 +869,21 @@ class MultigridSolver(base_poisson_solver.PoissonSolver):
       fine_operator: The operator on the finest level, which carries the
         boundary conditions. Every coarse operator is derived from it, so the
         conditions propagate down the hierarchy without being restated.
+      spacings: The spacing of `fine_operator` along each array axis, from
+        which the diagonals are computed.
 
     Returns:
       A list of `_Level`, finest first.
     """
     plan = _coarsening_plan(shape, self._cores, self._coarsest_shape)
+    diagonals = _level_diagonals(plan, spacings)
     levels = []
     # Level k's operator is scoped `A<k>`, so a profile shows the nesting:
     # `A2/A1/A0` is the fine Laplacian inside the level 2 operator.
     operator = _scoped('A0', fine_operator)
     current = shape
     # One record per coarsening, plus the coarsest.
-    for axes in (*plan, ()):
-      with jax.named_scope(f'L{len(levels)}'):
-        diagonal = _interior_diagonal(operator, current)
+    for axes, diagonal in zip((*plan, ()), diagonals):
       levels.append(_Level(current, operator, diagonal, axes))
       if axes:
         operator = _scoped(
@@ -998,8 +1061,12 @@ class MultigridSolver(base_poisson_solver.PoissonSolver):
     b = rhs[interior]
     x = p0[interior]
 
-    with jax.named_scope('setup'):
-      levels = self._hierarchy(b.shape, fine_operator)
+    gp = self._grid_params
+    spacings = tuple(
+        {'x': gp.dx, 'y': gp.dy, 'z': gp.dz}[name]
+        for name in gp.data_axis_order
+    )
+    levels = self._hierarchy(b.shape, fine_operator, spacings)
     for _ in range(self._num_iterations):
       with jax.named_scope('vcycle'):
         x = self._v_cycle(levels, 0, x, b)

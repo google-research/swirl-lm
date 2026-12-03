@@ -103,6 +103,7 @@ from typing import Callable, NamedTuple
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from swirl_lm.jax.communication import halo_exchange
 from swirl_lm.jax.linalg import base_poisson_solver
 from swirl_lm.jax.linalg import poisson_solver_pb2
@@ -147,18 +148,178 @@ def _interior_diagonal(
   return operator(impulse)[centre]
 
 
+# Probe columns this far apart share no row while a band reaches at most three
+# cells; the Galerkin factors reach two.
+_PROBE_STRIDE = 7
+
+# A 1D banded operator: `band[radius + o]` multiplies `u[i + o]` in row `i`,
+# as a float where every row agrees, else one value per row of the global line.
+_Band = tuple[float | np.ndarray, ...]
+
+
+def _face_ghost(kind, edge: jnp.ndarray, inner: jnp.ndarray) -> jnp.ndarray:
+  """The cell a homogeneous condition puts past a face, as `halo_exchange` does.
+
+  Args:
+    kind: The condition's `BCType`.
+    edge: The cell at the face.
+    inner: Its neighbour inside.
+
+  Returns:
+    The ghost cell.
+
+  Raises:
+    NotImplementedError: For a type `Pressure._build_dp_bc` never emits.
+  """
+  bc_type = halo_exchange.BCType
+  if kind in (bc_type.DIRICHLET, bc_type.NONREFLECTING):
+    return jnp.zeros_like(edge)
+  if kind == bc_type.NEUMANN:
+    return edge
+  if kind == bc_type.NEUMANN_2:
+    return 4.0 / 3.0 * edge - inner / 3.0
+  raise NotImplementedError(
+      f'The multigrid solver has no coarse operators for a {kind} face.'
+  )
+
+
+def _line_exchange(condition):
+  """The `exchange` of a 1D line along axis 0, without collectives.
+
+  Args:
+    condition: None if periodic, else the `BCType` at the low and high face.
+
+  Returns:
+    A function `(u, axis) -> (beyond_low, beyond_high)`.
+  """
+
+  def exchange(u, axis):
+    del axis
+    if condition is None:
+      return u[-1], u[0]
+    low, high = condition
+    return _face_ghost(low, u[0], u[1]), _face_ghost(high, u[-1], u[-2])
+
+  return exchange
+
+
+def _read_band(operator, length: int, periodic: bool) -> _Band:
+  """Reads a 1D banded operator off probes, at trace time.
+
+  Args:
+    operator: The operator, on a line of `length` cells along axis 0.
+    length: The line's length.
+    periodic: Whether every row is the same, so one impulse reads them all.
+
+  Returns:
+    The band, trimmed to its radius.
+  """
+  reach = _PROBE_STRIDE // 2
+  offsets = range(-reach, reach + 1)
+  if periodic:
+    centre = length // 2
+    impulse = jnp.zeros(length, jnp.float32).at[centre].set(1.0)
+    response = np.asarray(operator(impulse))
+    rows = np.array([[response[centre - o]] for o in offsets], np.float32)
+  else:
+    cells = np.arange(length)
+    combs = cells[:, None] % _PROBE_STRIDE == np.arange(_PROBE_STRIDE)
+    response = np.asarray(operator(jnp.asarray(combs, jnp.float32)))
+    rows = np.zeros((len(offsets), length), np.float32)
+    for o in offsets:
+      column = cells + o
+      inside = (column >= 0) & (column < length)
+      rows[o + reach, inside] = response[
+          cells[inside], column[inside] % _PROBE_STRIDE
+      ]
+  used = np.flatnonzero(np.any(rows != 0.0, axis=1)) - reach
+  # Empty for a one-cell line with Neumann at both ends.
+  radius = int(np.abs(used).max()) if used.size else 0
+  rows = rows[reach - radius : reach + radius + 1]
+  if np.all(rows == rows[:, :1]):
+    return tuple(float(c) for c in rows[:, 0])
+  return tuple(rows)
+
+
+def _level_factors(
+    plan: list[tuple[int, ...]],
+    spacings: tuple[float, ...],
+    lines: tuple,
+) -> list[tuple[tuple[_Band, _Band], ...]]:
+  """Every level's operator as 1D factors, finest first.
+
+  The fine operator is a sum of one second difference per axis and every
+  transfer acts on one axis, so level k's operator is
+  `sum_a L_a^k (x) prod_(b != a) M_b^k` with `L^k = R L^(k-1) P`,
+  `M^k = R M^(k-1) P` and `M^0 = I`, boundary rows included. Each factor is
+  composed on a 1D line with the cycle's own transfers and read off at trace
+  time: no device work and no collective.
+
+  Args:
+    plan: The axes halved at each coarsening, from `_coarsening_plan`.
+    spacings: The fine grid spacing along each array axis.
+    lines: Per array axis, None if periodic, else the fine global extent and
+      the `BCType` at the low and high face.
+
+  Returns:
+    Per level, per array axis, the stiffness band `L` and the mass band `M`.
+  """
+  per_axis = []
+  conditions = []
+  for axis, (h, line) in enumerate(zip(spacings, lines)):
+    if line is None:
+      # Any length reads a periodic band; this one leaves the coarsest line
+      # `_MIN_COARSEST_EXTENT` cells, wider than the probe.
+      length = _MIN_COARSEST_EXTENT * 2 ** sum(axis in axes for axes in plan)
+      condition = None
+    else:
+      length, condition = line
+    exchange = _line_exchange(condition)
+    conditions.append(condition)
+
+    def stiffness(u, exchange=exchange, h=h):
+      beyond_low, beyond_high = exchange(u, 0)
+      return (
+          _shift_up(u, 0, beyond_high) - 2.0 * u + _shift_down(u, 0, beyond_low)
+      ) / h**2
+
+    per_axis.append([stiffness, lambda u: u, length, exchange])
+
+  levels = []
+  with jax.ensure_compile_time_eval():
+    for axes in (*plan, ()):
+      levels.append(
+          tuple(
+              (
+                  _read_band(stiffness, length, condition is None),
+                  _read_band(mass, length, condition is None),
+              )
+              for (stiffness, mass, length, _), condition in zip(
+                  per_axis, conditions
+              )
+          )
+      )
+      for axis in axes:
+        stiffness, mass, length, exchange = per_axis[axis]
+        coarsen = functools.partial(
+            _coarsen_operator, exchange=exchange, axes=(0,)
+        )
+        per_axis[axis] = [
+            functools.partial(coarsen, fine_operator=stiffness),
+            functools.partial(coarsen, fine_operator=mass),
+            length // 2,
+            exchange,
+        ]
+  return levels
+
+
 def _level_diagonals(
     plan: list[tuple[int, ...]], spacings: tuple[float, ...]
 ) -> list[float]:
   """The interior diagonal of every level's operator, finest first.
 
-  The fine operator is a sum of one second difference per axis and every
-  transfer acts on one axis, so level k's operator is
-  `sum_a L_a^k (x) M_b^k (x) M_c^k` with `L^k = R L^(k-1) P`,
-  `M^k = R M^(k-1) P` and `M^0 = I`, and its interior diagonal is
-  `sum_a L_a^k[i, i] prod_(b != a) M_b^k[i, i]`. Each 1D factor is probed on
-  a periodic grid, where every row is interior, at trace time: this costs no
-  device work and no collective.
+  `sum_a L_a^k[i, i] prod_(b != a) M_b^k[i, i]`, from factors read on periodic
+  lines, where every row is interior.
 
   Args:
     plan: The axes halved at each coarsening, from `_coarsening_plan`.
@@ -167,47 +328,17 @@ def _level_diagonals(
   Returns:
     One diagonal per level, `len(plan) + 1` of them.
   """
-
-  def periodic(u, axis):
-    return u[_last(u, axis)], u[_first(axis)]
-
-  def second_difference(h):
-    return lambda u: (jnp.roll(u, -1) - 2.0 * u + jnp.roll(u, 1)) / h**2
-
-  # Per axis: the stiffness factor, the mass factor, and a length that leaves
-  # the coarsest factor `_MIN_COARSEST_EXTENT` cells, wider than its stencil.
-  factors = [
-      [
-          second_difference(h),
-          lambda u: u,
-          _MIN_COARSEST_EXTENT * 2 ** sum(axis in axes for axes in plan),
-      ]
-      for axis, h in enumerate(spacings)
-  ]
-  coarsen = functools.partial(_coarsen_operator, exchange=periodic, axes=(0,))
   diagonals = []
-  with jax.ensure_compile_time_eval():
-    for axes in (*plan, ()):
-      stiffness, mass = zip(*(
-          (
-              float(_interior_diagonal(stiffness_op, (length,))),
-              float(_interior_diagonal(mass_op, (length,))),
-          )
-          for stiffness_op, mass_op, length in factors
-      ))
-      diagonals.append(
-          sum(
-              stiffness[a] * math.prod(mass[:a] + mass[a + 1 :])
-              for a in range(len(factors))
-          )
-      )
-      for axis in axes:
-        stiffness_op, mass_op, length = factors[axis]
-        factors[axis] = [
-            functools.partial(coarsen, fine_operator=stiffness_op),
-            functools.partial(coarsen, fine_operator=mass_op),
-            length // 2,
-        ]
+  for factors in _level_factors(plan, spacings, (None,) * len(spacings)):
+    stiffness, mass = zip(
+        *((s[len(s) // 2], m[len(m) // 2]) for s, m in factors)
+    )
+    diagonals.append(
+        sum(
+            stiffness[a] * math.prod(mass[:a] + mass[a + 1 :])
+            for a in range(len(factors))
+        )
+    )
   return diagonals
 
 
@@ -250,7 +381,7 @@ def _smooth(
   # alone (`test_quasi_two_dimensional_grid_converges`; on 32 x 32 x 4 a weight
   # of 0.4 converges and 0.5 does not). Scale the weight per level by a bound
   # on the spectrum, e.g. the Gershgorin bound `||A e||_1 / |a_ii|` from the
-  # same 1D factors as `_level_diagonals` (exactly 2 on the fine grid, so
+  # 1D factors of `_level_factors` (exactly 2 on the fine grid, so
   # `weight * 2 / bound` leaves it unchanged there), or switch to a Chebyshev
   # smoother.
 
@@ -324,7 +455,9 @@ def _coarsen_operator(error, fine_operator, exchange, axes):
   """`R A P`, the Galerkin coarse operator built from `fine_operator`.
 
   `axes` has to be the same subset the cycle restricts and prolongates with
-  at this level.
+  at this level. The hierarchy composes it on 1D lines only, in
+  `_level_factors`; nested in 3D, each application would cost a fine-grid
+  operator and its exchanges.
 
   Args:
     error: The coarse field to apply it to.
@@ -335,16 +468,131 @@ def _coarsen_operator(error, fine_operator, exchange, axes):
   Returns:
     The coarse operator applied to `error`.
   """
-  # TODO: Nesting makes every coarse operator cost a fine-grid Laplacian,
-  # its halo exchange and 2k transfers, so coarse levels never get cheaper and
-  # a V-cycle costs several times the optimal work. The fine operator is a
-  # Kronecker sum and P is a tensor product, so the Galerkin operator is
-  # exactly `sum_d A_d ⊗ M_e ⊗ M_f` with `A_d <- P_d^T A_d P_d`,
-  # `M_d <- P_d^T M_d P_d` (pentadiagonal 1D factors, boundary rows included).
-  # Assemble those factors once and apply them in O(N_k).
   return _restrict(
       fine_operator(_prolongate(error, exchange, axes)), exchange, axes
   )
+
+
+def _make_halo(grid_params, cores: tuple[int, ...]):
+  """Builds `(u, widths) -> u` padded by `widths[axis]` cells per axis.
+
+  The padding is the neighbour's cells at a seam or a periodic wrap, and zero
+  past a face of the domain: the bands carry the boundary conditions in their
+  boundary rows. Axes are padded in turn, each sending what the previous ones
+  added, which fills the corners. One message each way per axis.
+
+  Args:
+    grid_params: The grid parametrization, for axis names and periodicity.
+    cores: Devices along each array axis.
+
+  Returns:
+    The padding function.
+  """
+
+  def halo(u: jnp.ndarray, widths: tuple[int, ...]) -> jnp.ndarray:
+    with jax.named_scope('HaloExchange'):
+      for axis, width in enumerate(widths):
+        if not width:
+          continue
+        name = grid_params.data_axis_order[axis]
+        periodic = grid_params.periodic_dims[axis]
+        extent = u.shape[axis]
+        low = jax.lax.slice_in_dim(u, 0, width, axis=axis)
+        high = jax.lax.slice_in_dim(u, extent - width, extent, axis=axis)
+        with jax.named_scope(name):
+          if cores[axis] == 1:
+            below, above = (
+                (high, low)
+                if periodic
+                else (jnp.zeros_like(high), jnp.zeros_like(low))
+            )
+          else:
+            # A device that no pair sends to receives zeros.
+            last = cores[axis] - 1
+            up = [(j, j + 1) for j in range(last)]
+            down = [(j + 1, j) for j in range(last)]
+            if periodic:
+              up.append((last, 0))
+              down.append((0, last))
+            below = jax.lax.ppermute(high, name, perm=up)
+            above = jax.lax.ppermute(low, name, perm=down)
+        u = jnp.concatenate([below, u, above], axis=axis)
+    return u
+
+  return halo
+
+
+def _apply_band(
+    v: jnp.ndarray, band: _Band, axis: int, width: int
+) -> jnp.ndarray:
+  """`band` along `axis` of `v`, consuming the `width` cells past each end."""
+  radius = len(band) // 2
+  extent = v.shape[axis] - 2 * width
+  result = None
+  for start, coefficient in enumerate(band, start=width - radius):
+    if isinstance(coefficient, float) and coefficient == 0.0:
+      continue
+    term = jax.lax.slice_in_dim(v, start, start + extent, axis=axis)
+    if not isinstance(coefficient, float) or coefficient != 1.0:
+      term = coefficient * term
+    result = term if result is None else result + term
+  if result is None:
+    result = jnp.zeros_like(
+        jax.lax.slice_in_dim(v, width, width + extent, axis)
+    )
+  return result
+
+
+def _assembled_operator(
+    u: jnp.ndarray,
+    factors: tuple[tuple[_Band, _Band], ...],
+    halo,
+    grid_params,
+    cores: tuple[int, ...],
+) -> jnp.ndarray:
+  """`sum_a L_a (x) prod_(b != a) M_b`, from `_level_factors`, after one halo.
+
+  Args:
+    u: The field, per core.
+    factors: This level's stiffness and mass band per array axis.
+    halo: From `_make_halo`.
+    grid_params: The grid parametrization, for the mesh axis names.
+    cores: Devices along each array axis.
+
+  Returns:
+    The operator applied to `u`.
+  """
+
+  def local(band, axis):
+    """`band`'s per-row coefficients for this core, shaped to broadcast."""
+    extent = u.shape[axis]
+    shape = [1] * u.ndim
+    shape[axis] = extent
+    rows = []
+    for coefficient in band:
+      if not isinstance(coefficient, float):
+        coefficient = jnp.asarray(coefficient)
+        if cores[axis] > 1:
+          start = jax.lax.axis_index(grid_params.data_axis_order[axis]) * extent
+          coefficient = jax.lax.dynamic_slice_in_dim(coefficient, start, extent)
+        coefficient = coefficient.reshape(shape)
+      rows.append(coefficient)
+    return tuple(rows)
+
+  widths = tuple(max(len(s), len(m)) // 2 for s, m in factors)
+  # `mass` is `prod M u` over the axes done so far, `total` the operator.
+  mass, total = halo(u, widths), None
+  for axis, (stiffness_band, mass_band) in enumerate(factors):
+    width = widths[axis]
+    stiffness_band = local(stiffness_band, axis)
+    mass_band = local(mass_band, axis)
+    term = _apply_band(mass, stiffness_band, axis, width)
+    if total is not None:
+      term = term + _apply_band(total, mass_band, axis, width)
+    total = term
+    if axis < len(factors) - 1:
+      mass = _apply_band(mass, mass_band, axis, width)
+  return total
 
 
 def _shift_up(
@@ -527,8 +775,9 @@ def _prolongate(
 _MIN_COARSEST_EXTENT = 8
 
 # The smallest a per-core block may become. Two cells would be enough for the
-# transfers, which only de-interleave with stride two; lowering it to that is
-# untested, and changes the coarsening plan on narrow partitions.
+# transfers, which only de-interleave with stride two, and for the halo of the
+# assembled operators; lowering it to that is untested, and changes the
+# coarsening plan on narrow partitions.
 _MIN_PER_CORE_EXTENT = 4
 
 # TODO: 5 coarsenings diverges, need to investigate.
@@ -536,9 +785,9 @@ _MIN_PER_CORE_EXTENT = 4
 # scales with the number of nested `R A P` wrappings, and a level adds one of
 # those however many axes it touches.
 # TODO: Likely candidates: the smoother instability noted in `_smooth`
-# (lambda_max(D^-1 A) grows with depth), and float32 cancellation from
-# evaluating each coarse operator through the fine one. Lift the cap once the
-# coarse operators are assembled and the smoother weight is bounded.
+# (lambda_max(D^-1 A) grows with depth), and float32 cancellation in the
+# Galerkin products, now in the 1D probes of `_level_factors`. Lift the cap
+# once the smoother weight is bounded.
 _MAX_COARSENINGS = 4
 
 
@@ -650,7 +899,7 @@ def _validate_coarsenable(
     has nothing to coarsen: the V-cycle correctly degenerates to its
     smoother.
   - A grid above that floor which still cannot be halved (e.g., odd node extent,
-    or split into per-core blocks too small for the diagonal probe) is refused
+    or split into per-core blocks below `_MIN_PER_CORE_EXTENT`) is refused
     here rather than silently costing a hierarchy's compile time to run weighted
     Jacobi.
 
@@ -696,8 +945,8 @@ def _validate_coarsenable(
     elif extent // 2 < _MIN_PER_CORE_EXTENT:
       reasons.append(
           f'{name} is {extent} per core, which halves to {extent // 2}, '
-          f'below the floor of {_MIN_PER_CORE_EXTENT} that the diagonal '
-          f'probe needs; set `grid_size.{name}` to '
+          f'below the floor of {_MIN_PER_CORE_EXTENT} cells per core; set '
+          f'`grid_size.{name}` to '
           f'{2 * _MIN_PER_CORE_EXTENT + 2 * halo} or more'
       )
     else:
@@ -864,38 +1113,52 @@ class MultigridSolver(base_poisson_solver.PoissonSolver):
     points, the measured ratio drifts with the grid, and no scalar can reconcile
     them. Defining the coarse operator by the transfers removes the question.
 
+    Each coarse operator is assembled from 1D factors (`_level_factors`) with
+    `boundary_conditions`, which must be the conditions `fine_operator`
+    applies; `Pressure` builds both from `_build_dp_bc`.
+
     Args:
       shape: The finest grid shape, unknowns only.
-      fine_operator: The operator on the finest level, which carries the
-        boundary conditions. Every coarse operator is derived from it, so the
-        conditions propagate down the hierarchy without being restated.
-      spacings: The spacing of `fine_operator` along each array axis, from
-        which the diagonals are computed.
+      fine_operator: The operator on the finest level.
+      spacings: The spacing of `fine_operator` along each array axis.
 
     Returns:
       A list of `_Level`, finest first.
     """
+    gp = self._grid_params
+    lines = []
+    for axis, name in enumerate(gp.data_axis_order):
+      if gp.periodic_dims[axis]:
+        lines.append(None)
+        continue
+      faces = self.boundary_conditions[_XYZ.index(name)] or (None, None)
+      lines.append((
+          self._cores[axis] * shape[axis],
+          tuple(
+              halo_exchange.BCType.DIRICHLET if face is None else face[0]
+              for face in faces
+          ),
+      ))
     plan = _coarsening_plan(shape, self._cores, self._coarsest_shape)
     diagonals = _level_diagonals(plan, spacings)
+    factors = _level_factors(plan, spacings, tuple(lines))
+    halo = _make_halo(gp, self._cores)
     levels = []
-    # Level k's operator is scoped `A<k>`, so a profile shows the nesting:
-    # `A2/A1/A0` is the fine Laplacian inside the level 2 operator.
-    operator = _scoped('A0', fine_operator)
     current = shape
-    # One record per coarsening, plus the coarsest.
-    for axes, diagonal in zip((*plan, ()), diagonals):
-      levels.append(_Level(current, operator, diagonal, axes))
-      if axes:
-        operator = _scoped(
-            f'A{len(levels)}',
-            functools.partial(
-                _coarsen_operator,
-                fine_operator=operator,
-                exchange=self._exchange,
-                axes=axes,
-            ),
-        )
-        current = _coarsened(current, axes)
+    # One record per coarsening, plus the coarsest; level k's operator is
+    # scoped `A<k>`.
+    for index, (axes, diagonal) in enumerate(zip((*plan, ()), diagonals)):
+      operator = fine_operator if index == 0 else functools.partial(
+          _assembled_operator,
+          factors=factors[index],
+          halo=halo,
+          grid_params=gp,
+          cores=self._cores,
+      )
+      levels.append(
+          _Level(current, _scoped(f'A{index}', operator), diagonal, axes)
+      )
+      current = _coarsened(current, axes)
     return levels
 
   def _v_cycle(self, levels, index: int, u, b):
@@ -924,8 +1187,8 @@ class MultigridSolver(base_poisson_solver.PoissonSolver):
       # descending through a transfer pair that would do nothing.
       # TODO: Solve here instead of smoothing. A few Jacobi sweeps
       # barely reduce the smoothest error on a coarsest grid that can still be
-      # 16^3 or more, so convergence degrades as the grid grows. With
-      # assembled Kronecker factors this is an exact fast-diagonalization
+      # 16^3 or more, so convergence degrades as the grid grows. With the
+      # factors of `_level_factors` this is an exact fast-diagonalization
       # solve (pseudo-inverse when singular); otherwise a fixed number of CG
       # iterations.
       with jax.named_scope(scope), jax.named_scope('coarsest_smooth'):
@@ -965,7 +1228,8 @@ class MultigridSolver(base_poisson_solver.PoissonSolver):
 
     The halos are stripped on the way in and restored on the way out, so the
     cycle works on unknowns alone, with the boundary conditions applied by
-    `halo_update_fn` inside the operator. The transfers reach one cell past
+    `halo_update_fn` inside the fine operator and carried by the boundary rows
+    of the assembled coarse ones. The transfers reach one cell past
     each face and get it from an exchange of their own, at that level's shape
     and a halo width of one, so the coarse grids are partitioned too: at an
     inter-device seam the plane is the neighbour's, at a face of the domain it

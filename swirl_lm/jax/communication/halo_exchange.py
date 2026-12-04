@@ -153,6 +153,14 @@ def _do_exchange(
       return high_halo_from_self, low_halo_from_self
     else:
       return (jnp.zeros_like(high_halo_from_self),) * 2
+  if num_cores == 2:
+    # Both neighbors are the same core: one message.
+    halos = jax.lax.ppermute(
+        jnp.stack([high_halo_from_self, low_halo_from_self]),
+        axis,
+        perm=[(0, 1), (1, 0)],
+    )
+    return halos[0], halos[1]
 
   high_halo_for_self = jax.lax.ppermute(
       low_halo_from_self,
@@ -363,6 +371,112 @@ def _inplace_halo_exchange_1d(
   return result
 
 
+def _halo_from_bc_slab(
+    array: ScalarField,
+    bcs: list[tuple[BCType, jax.Array | float] | None],
+    axis: str,
+    side: SideType,
+    halo_width: int,
+    grid_params: grid_parametrization.GridParametrization,
+) -> ScalarField:
+  """The `halo_width` halo planes on `side` that follow from the BC alone.
+
+  Planes are set innermost first, as in `_inplace_halo_exchange_1d`, on a copy
+  of the halo and the two interior planes `NEUMANN_2` reads.
+
+  Args:
+    array: A 3D array with at least `halo_width + 2` planes along `axis`.
+    bcs: The BC of each halo plane, by `plane` index as in
+      `_inplace_halo_exchange_1d`. `None` is homogeneous Dirichlet.
+    axis: The axis normal to the halo.
+    side: The side of the halo.
+    halo_width: The halo width.
+    grid_params: The grid parametrization object.
+
+  Returns:
+    The halo slab, `halo_width` planes thick along `axis`.
+  """
+  dim = grid_params.get_axis_index(axis)
+  n = array.shape[dim]  # pyrefly: ignore[bad-index]
+  m = halo_width + 2
+  low = side == SideType.LOW
+  region = jax.lax.slice_in_dim(
+      array, 0 if low else n - m, m if low else n, axis=dim
+  )
+  plane_shape = common_ops.get_face(region, axis, 0, 0, grid_params).shape
+  for plane in range(halo_width - 1, -1, -1):
+    bc = bcs[plane]
+    if bc is None:
+      bc = (BCType.DIRICHLET, 0.0)
+    value = _get_halo_from_bc(region, plane, bc, axis, side, grid_params)
+    value = jnp.broadcast_to(
+        jnp.asarray(value, dtype=array.dtype), plane_shape
+    )
+    region = common_ops.array_scatter_1d_update(
+        region, axis, plane if low else m - plane - 1, value, grid_params
+    )
+  return jax.lax.slice_in_dim(
+      region, 0 if low else 2, halo_width if low else m, axis=dim
+  )
+
+
+def _inplace_halo_exchange_slab(
+    array: ScalarField,
+    axis: str,
+    mesh: Mesh,
+    periodic: bool,
+    bcs_low: list[tuple[BCType, jax.Array | float] | None],
+    bcs_high: list[tuple[BCType, jax.Array | float] | None],
+    halo_width: int,
+    grid_params: grid_parametrization.GridParametrization,
+) -> ScalarField:
+  """`_inplace_halo_exchange_1d` for all planes at once: one slab per side.
+
+  Same values. The planes sent are interior ones, so `array` needs at least
+  `halo_width` interior planes along `axis`.
+
+  Args:
+    array: A 3D array representing the field.
+    axis: Axis along which the halo exchange is to be performed.
+    mesh: A jax Mesh object representing the device topology.
+    periodic: Whether the dimension is periodic.
+    bcs_low: The low side's BC of each halo plane, by `plane` index.
+    bcs_high: The high side's BC of each halo plane, by `plane` index.
+    halo_width: The halo width.
+    grid_params: The grid parametrization object.
+
+  Returns:
+    `array` with the halo exchange and boundary conditions applied.
+  """
+  dim = grid_params.get_axis_index(axis)
+  n = array.shape[dim]  # pyrefly: ignore[bad-index]
+  w = halo_width
+  low_halo, high_halo = _do_exchange(
+      mesh,
+      axis,
+      jax.lax.slice_in_dim(array, w, 2 * w, axis=dim),
+      jax.lax.slice_in_dim(array, n - 2 * w, n - w, axis=dim),
+      periodic,
+  )
+  if not periodic:
+    index = jax.lax.axis_index(axis)
+    last = common_ops.get_device_count_along_axes(mesh, axis) - 1
+    low_halo = jnp.where(
+        index == 0,
+        _halo_from_bc_slab(array, bcs_low, axis, SideType.LOW, w, grid_params),
+        low_halo,
+    )
+    high_halo = jnp.where(
+        index == last,
+        _halo_from_bc_slab(
+            array, bcs_high, axis, SideType.HIGH, w, grid_params
+        ),
+        high_halo,
+    )
+  array = jax.lax.dynamic_update_slice_in_dim(array, low_halo, 0, dim)
+  return jax.lax.dynamic_update_slice_in_dim(array, high_halo, n - w, dim)
+
+
 def inplace_halo_exchange(
     array: ScalarField,
     axes: tuple[str, ...],
@@ -390,8 +504,8 @@ def inplace_halo_exchange(
   sequence. For a high boundary the innermost plane is the 0th element. In the
   Neumann case the grid spacing is not taken into account, so the value
   specified by the constant or the 2D plane(s) should take into account the grid
-  spacing as appropriate. Halo exchange / applying boundary conditions is done
-  one plane at a time for performance reasons.
+  spacing as appropriate. Each side's halo is sent as one slab; boundary
+  conditions are applied one plane at a time, innermost first.
 
   Args:
     array: A 3D array representing the field.
@@ -434,19 +548,13 @@ def inplace_halo_exchange(
 
   def get_bc_val(bc_info, plane):
     """Updates the boundary condition information at a specific `plane`."""
-    if bc_info is not None:
-      # Create a mutable copy of the bc passed in.
-      bc_info_plane = list(bc_info)
-      # If the boundary condition is a list of planes select the relevant one.
-      bc_info_plane[1] = (
-          bc_info_plane[1]
-          if isinstance(bc_info_plane[1], float)
-          else bc_info_plane[1][plane]
-      )
-    else:
-      bc_info_plane = None
-
-    return bc_info_plane
+    if bc_info is None:
+      return None
+    bc_type, bc_value = bc_info
+    # If the boundary condition is a list of planes select the relevant one.
+    return bc_type, (
+        bc_value if isinstance(bc_value, float) else bc_value[plane]
+    )
 
   with jax.named_scope("HaloExchange"):
     for axis, periodic, bc in zip(axes, periodic_dims, boundary_conditions):  # pyrefly: ignore[bad-argument-type]
@@ -456,30 +564,49 @@ def inplace_halo_exchange(
           bc_high, array, axis, halo_width, grid_params  # pyrefly: ignore[bad-argument-type]
       )
 
-      # Apply halo exchange for each plane in `width`, one by one, from
-      # innermost to outermost (`plane = width - 1` to `plane = 0`). The
-      # `plane` index is relative to a low set of boundary planes ordered along
-      # dim (that is, from outermost to innermost). Calling
-      # `_inplace_halo_exchange_1d` with planes in this order is necessary in
-      # order for Neumann boundary conditions to be applied correctly.
-      for plane in range(halo_width - 1, -1, -1):
-        # Select the relevant planes from the sequence of bc planes.
-        bc_low_plane = get_bc_val(bc_low, plane)
-        bc_high_plane = get_bc_val(bc_high, halo_width - plane - 1)
+      # Select the relevant planes from the sequence of bc planes.
+      bcs_low = [get_bc_val(bc_low, plane) for plane in range(halo_width)]
+      bcs_high = [
+          get_bc_val(bc_high, halo_width - plane - 1)
+          for plane in range(halo_width)
+      ]
+      dim = grid_params.get_axis_index(axis)
+      n = array.shape[dim]  # pyrefly: ignore[bad-index]
 
-        # Per axis, so a profile can tell the inter-node one apart.
-        with jax.named_scope(axis):
-          array = _inplace_halo_exchange_1d(
+      # Per axis, so a profile can tell the inter-node one apart.
+      with jax.named_scope(axis):
+        if 0 < halo_width and 3 * halo_width <= n:
+          array = _inplace_halo_exchange_slab(
               array,
               axis,
               mesh,
               bool(periodic),
-              bc_low_plane,
-              bc_high_plane,
+              bcs_low,
+              bcs_high,
               halo_width,
-              plane,
               grid_params,
           )
+        else:
+          # Fewer interior planes than `halo_width`: the planes sent are halo
+          # planes set earlier in the loop. Apply halo exchange for each plane
+          # in `width`, one by one, from innermost to outermost (`plane =
+          # width - 1` to `plane = 0`). The `plane` index is relative to a low
+          # set of boundary planes ordered along dim (that is, from outermost
+          # to innermost). Calling `_inplace_halo_exchange_1d` with planes in
+          # this order is necessary in order for Neumann boundary conditions
+          # to be applied correctly.
+          for plane in range(halo_width - 1, -1, -1):
+            array = _inplace_halo_exchange_1d(
+                array,
+                axis,
+                mesh,
+                bool(periodic),
+                bcs_low[plane],
+                bcs_high[plane],
+                halo_width,
+                plane,
+                grid_params,
+            )
 
     return array
 

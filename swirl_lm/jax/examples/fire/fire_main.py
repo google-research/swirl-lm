@@ -21,6 +21,7 @@ import jax
 
 from swirl_lm.base import parameters_pb2
 from swirl_lm.jax.base import parameters as parameters_lib
+from swirl_lm.jax.core import distribution
 from swirl_lm.jax.core import driver as driver_lib
 from swirl_lm.jax.examples.fire import fire
 
@@ -49,6 +50,12 @@ _CHECKPOINT_INTERVAL = flags.DEFINE_integer(
     10,
     'interval at which to write solution.',
 )
+_MULTIPROCESS = flags.DEFINE_boolean(
+    'multiprocess',
+    None,
+    'Whether to join a multi-process JAX cluster. Unset decides from the '
+    'launcher environment; --nomultiprocess forces a single-process run.',
+)
 
 FLAGS = flags.FLAGS
 
@@ -65,6 +72,10 @@ def _make_params() -> parameters_lib.SwirlLMParameters:
 
 
 def main(_):
+  # Before anything that touches the XLA backend, so a multi-node job sees
+  # every GPU rather than only its own.
+  distribution.initialize(multiprocess=_MULTIPROCESS.value)
+
   params = _make_params()
 
   simulation = fire.Fire(params)

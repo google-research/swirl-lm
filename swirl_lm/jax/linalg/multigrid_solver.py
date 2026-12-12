@@ -479,7 +479,8 @@ def _make_halo(grid_params, cores: tuple[int, ...]):
   The padding is the neighbour's cells at a seam or a periodic wrap, and zero
   past a face of the domain: the bands carry the boundary conditions in their
   boundary rows. Axes are padded in turn, each sending what the previous ones
-  added, which fills the corners. One message each way per axis.
+  added, which fills the corners. One message each way per axis, or one in all
+  on a 2-core axis.
 
   Args:
     grid_params: The grid parametrization, for axis names and periodicity.
@@ -506,6 +507,16 @@ def _make_halo(grid_params, cores: tuple[int, ...]):
                 if periodic
                 else (jnp.zeros_like(high), jnp.zeros_like(low))
             )
+          elif cores[axis] == 2:
+            # Both neighbours are the same core: one message.
+            received = jax.lax.ppermute(
+                jnp.stack([high, low]), name, perm=[(0, 1), (1, 0)]
+            )
+            below, above = received[0], received[1]
+            if not periodic:
+              index = jax.lax.axis_index(name)
+              below = jnp.where(index == 0, 0, below)
+              above = jnp.where(index == 1, 0, above)
           else:
             # A device that no pair sends to receives zeros.
             last = cores[axis] - 1

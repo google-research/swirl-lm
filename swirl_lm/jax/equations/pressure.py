@@ -143,7 +143,7 @@ class Pressure:
       params: parameters_lib.SwirlLMParameters,
       thermodynamics: thermodynamics_manager.ThermodynamicsManager,
       solver_option: poisson_solver_pb2.PoissonSolver | None = None,
-      num_d_rho_filter: int = _DEFAULT_NUM_D_RHO_FILTER,
+      num_d_rho_filter: int | None = None,
   ):
     """Initializes the pressure library.
 
@@ -153,7 +153,8 @@ class Pressure:
         in flow-dependent pressure BCs.
       solver_option: The Poisson solver configuration proto. If None, uses a
         default CG solver.
-      num_d_rho_filter: Number of density difference filter applications.
+      num_d_rho_filter: Number of density difference filter applications. If
+        None, `pressure.num_d_rho_filter` from the configuration, as in TF.
     """
     self._params = params
     self._kernel_op = params.kernel_op
@@ -176,6 +177,12 @@ class Pressure:
         self._solver_option,
         use_stretched_grid=tuple(params.use_stretched_grid),
     )
+    if num_d_rho_filter is None:
+      num_d_rho_filter = (
+          params.pressure.num_d_rho_filter
+          if params.pressure is not None
+          else _DEFAULT_NUM_D_RHO_FILTER
+      )
     self._num_d_rho_filter = num_d_rho_filter
 
     # Pre-register filter kernels used by drho filtering so that
@@ -1015,7 +1022,10 @@ class Pressure:
               halo_width=halo_width,
           )
 
-        drho = jax.lax.fori_loop(0, self._num_d_rho_filter, filter_body, drho_0)
+        with jax.named_scope('drho_filter'):
+          drho = jax.lax.fori_loop(
+              0, self._num_d_rho_filter, filter_body, drho_0
+          )
         drho_dt = drho * inv_dt
       else:
         # Constant density case (e.g., TGV): no density change.
@@ -1023,22 +1033,26 @@ class Pressure:
 
     # === Build RHS of Poisson equation ===
     # b = div(rho*u)/dt + drho_dt/dt + numerical_consistency
-    divergence_term = self._compute_divergence_term(
-        states['rho_u'],
-        states['rho_v'],
-        states['rho_w'],
-        dt,
-        additional_states,
-    )
+    with jax.named_scope('divergence'):
+      divergence_term = self._compute_divergence_term(
+          states['rho_u'],
+          states['rho_v'],
+          states['rho_w'],
+          dt,
+          additional_states,
+      )
 
-    if self._params.enable_rhie_chow_correction:
-      numerical_consistency = self._rhie_chow_numerical_consistency_correction(
-          states['p'], self._params.grid_spacings
-      )
-    else:
-      numerical_consistency = self._numerical_consistency_correction(
-          states['dp'], states['rho'], additional_states
-      )
+    with jax.named_scope('consistency'):
+      if self._params.enable_rhie_chow_correction:
+        numerical_consistency = (
+            self._rhie_chow_numerical_consistency_correction(
+                states['p'], self._params.grid_spacings
+            )
+        )
+      else:
+        numerical_consistency = self._numerical_consistency_correction(
+            states['dp'], states['rho'], additional_states
+        )
 
     # Source term (mass source). Supports both JAX convention ('mass_source')
     # and TF convention ('src_rho'), as well as source_update_fn for 'rho'.
@@ -1061,13 +1075,14 @@ class Pressure:
 
     halo_update_fn = functools.partial(self._dp_halo_update_fn, mesh=mesh)
 
-    poisson_solution = self._solver.solve(
-        rhs=b,
-        p0=dp0,
-        mesh=mesh,
-        halo_update_fn=halo_update_fn,
-        additional_states=dict(additional_states),
-    )
+    with jax.named_scope('poisson'):
+      poisson_solution = self._solver.solve(
+          rhs=b,
+          p0=dp0,
+          mesh=mesh,
+          halo_update_fn=halo_update_fn,
+          additional_states=dict(additional_states),
+      )
 
     dp: ScalarField = jnp.asarray(poisson_solution[base_poisson_solver.X])
 
@@ -1080,23 +1095,24 @@ class Pressure:
       )
 
     if self._params.log_poisson_residual:
-      self._report_poisson_residual(
-          dp,
-          b,
-          mesh,
-          halo_update_fn,
-          singular=not has_dirichlet_bc,
-          iterations=poisson_solution.get(base_poisson_solver.ITERATIONS),  # pyrefly: ignore[bad-argument-type]
-      )
-      self._report_continuity_residual(
-          states,
-          states_0,
-          dp,
-          divergence_term,
-          b - numerical_consistency,
-          mesh,
-          additional_states,
-      )
+      with jax.named_scope('report'):
+        self._report_poisson_residual(
+            dp,
+            b,
+            mesh,
+            halo_update_fn,
+            singular=not has_dirichlet_bc,
+            iterations=poisson_solution.get(base_poisson_solver.ITERATIONS),  # pyrefly: ignore[bad-argument-type]
+        )
+        self._report_continuity_residual(
+            states,
+            states_0,
+            dp,
+            divergence_term,
+            b - numerical_consistency,
+            mesh,
+            additional_states,
+        )
 
     return {
         'p': states['p'] + dp,

@@ -1049,10 +1049,11 @@ class HierarchyTest(absltest.TestCase):
     )
     exchange = _stub_exchange('dirichlet')
     solver._exchange = exchange
+    solver.boundary_conditions = _bc_spec(('DD', 'DD', 'DD'))
     spacings = (1.0, 0.5, 2.0)
 
     levels = solver._hierarchy(
-        (8, 32, 16), _stub_laplacian(spacings, exchange)
+        (8, 32, 16), _stub_laplacian(spacings, exchange), spacings
     )
 
     self.assertEqual(

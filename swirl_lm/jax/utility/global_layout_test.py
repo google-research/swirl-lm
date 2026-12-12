@@ -26,8 +26,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from unittest import mock
+
 from absl.testing import absltest
 from absl.testing import parameterized
+import jax
+from jax.experimental import multihost_utils
+import jax.numpy as jnp
 import numpy as np
 from swirl_lm.jax.utility import global_layout
 from swirl_lm.jax.utility import grid_parametrization
@@ -370,6 +375,45 @@ class InflateToGlobalTest(absltest.TestCase):
           target_shape=_SHARDED_SHAPE,
           existing=np.zeros((12, 5, 5)),
       )
+
+
+class ToHostArrayTest(absltest.TestCase):
+
+  def test_single_process_returns_the_numpy_value(self):
+    expected = np.arange(24.0, dtype=np.float32).reshape(2, 3, 4)
+
+    actual = global_layout.to_host_array(jnp.asarray(expected))
+
+    self.assertIsInstance(actual, np.ndarray)
+    np.testing.assert_array_equal(actual, expected)
+
+  def test_multi_process_gathers_an_array_spanning_processes(self):
+    arr = mock.Mock(is_fully_addressable=False)
+    gathered = np.ones((2, 2), dtype=np.float32)
+
+    with mock.patch.object(
+        jax, 'process_count', return_value=2
+    ), mock.patch.object(
+        multihost_utils, 'process_allgather', return_value=gathered
+    ) as gather:
+      actual = global_layout.to_host_array(arr)
+
+    gather.assert_called_once_with(arr, tiled=True)
+    np.testing.assert_array_equal(actual, gathered)
+
+  def test_single_process_skips_allgather_even_if_not_addressable(self):
+    arr = mock.Mock(is_fully_addressable=False)
+    expected = np.ones((2, 2), dtype=np.float32)
+
+    with (
+        mock.patch.object(jax, 'process_count', return_value=1),
+        mock.patch.object(multihost_utils, 'process_allgather') as gather,
+        mock.patch.object(np, 'asarray', return_value=expected),
+    ):
+      actual = global_layout.to_host_array(arr)
+
+    gather.assert_not_called()
+    np.testing.assert_array_equal(actual, expected)
 
 
 if __name__ == '__main__':

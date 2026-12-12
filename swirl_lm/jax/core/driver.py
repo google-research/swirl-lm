@@ -183,15 +183,25 @@ def create_mesh(
   # state yet still enters the compiled cycle, and the job hangs instead of
   # failing -- the worst outcome in a batch queue. Refuse it.
   if jax.process_count() > 1 and jax.device_count() != num_devices:
+    per_process = max(jax.local_device_count(), 1)
+    # Name a task count only when it reproduces `num_devices` exactly.
+    if num_devices % per_process == 0:
+      relaunch = (
+          f'launch {num_devices // per_process} task(s) of {per_process} '
+          'device(s)'
+      )
+    else:
+      relaunch = (
+          f'relaunch with {num_devices} devices in total, which '
+          f'{per_process} per process does not divide evenly'
+      )
     raise ValueError(
         f'computation_shape is {gp.cx}x{gp.cy}x{gp.cz} = {num_devices}, but '
         f'this {jax.process_count()}-process job has {jax.device_count()} '
         f'{jax.default_backend()} devices '
         f'({jax.local_device_count()} per process). A multi-process run must '
         'use every device: set cores_x/cores_y/cores_z so their product is '
-        f'{jax.device_count()}, or launch '
-        f'{num_devices // max(jax.local_device_count(), 1)} '
-        f'task(s) of {jax.local_device_count()} device(s).'
+        f'{jax.device_count()}, or {relaunch}.'
     )
   # Taking a prefix of `jax.devices()` means a computation_shape smaller than
   # the machine runs happily on a subset and leaves the rest idle, with
@@ -1243,14 +1253,18 @@ def run_simulation(
       dict(mesh.shape),
   )
 
+  # Treat an empty string the same as None (no profiling), matching
+  # `checkpoint_dir`.
+  profile_dir = profile_dir or None
+
   # Separate directories by process.
-  if profile_dir is not None and jax.process_count() > 1:
+  if profile_dir and jax.process_count() > 1:
     profile_dir = os.path.join(
         profile_dir, f'process_{jax.process_index():03d}'
     )
 
   # Fail here rather than run to completion and write no trace.
-  if profile_dir is not None and not 0 < profile_cycle < num_cycles:
+  if profile_dir and not 0 < profile_cycle < num_cycles:
     raise ValueError(
         f'profile_cycle={profile_cycle} is not a cycle this run reaches after'
         f' the compilation: it has to lie in [1, {num_cycles - 1}], so a'
@@ -1262,33 +1276,37 @@ def run_simulation(
 
   # Step of the most recent checkpoint, so the final save can skip a store the
   # last cycle already wrote.
-  last_checkpoint_step = -1
+  last_checkpoint_step: int | None = None
 
   for cycle_idx in range(num_cycles):
     init_step_id = jnp.int32(steps_completed)
 
     # The window has to close after the block below and not after the
     # dispatch, or it records a queue of launches and no device work.
-    tracing = profile_dir is not None and cycle_idx == profile_cycle
-    if tracing:
-      jax.profiler.start_trace(profile_dir)
-      logging.info('Tracing cycle %d into %s.', cycle_idx, profile_dir)
+    trace_dir = profile_dir if cycle_idx == profile_cycle else None
+    if trace_dir is not None:
+      jax.profiler.start_trace(trace_dir)
+      logging.info('Tracing cycle %d into %s.', cycle_idx, trace_dir)
 
     # Time the compute portion of each cycle. The annotation names the cycle
     # in the trace and costs nothing while no trace is open.
     compute_start = time.time()
-    with jax.profiler.StepTraceAnnotation('cycle', step_num=cycle_idx):
-      state, samples = _jit_one_cycle(state, init_step_id)
-      # Block until computation completes (for accurate timing).
-      jax.block_until_ready(state)
-    compute_time = time.time() - compute_start
+    try:
+      with jax.profiler.StepTraceAnnotation('cycle', step_num=cycle_idx):
+        state, samples = _jit_one_cycle(state, init_step_id)
+        # Block until computation completes (for accurate timing).
+        jax.block_until_ready(state)
+      compute_time = time.time() - compute_start
+    finally:
+      # In `finally`, so that a cycle that fails still writes its trace.
+      if trace_dir is not None:
+        jax.profiler.stop_trace()
 
-    if tracing:
-      jax.profiler.stop_trace()
+    if trace_dir is not None:
       # The traced cycle pays the profiler's overhead, so read its
       # `compute_time` as a trace artifact and not as a measurement.
       logging.info('Trace of cycle %d written under %s.',
-                   cycle_idx, profile_dir)
+                   cycle_idx, trace_dir)
 
     if probe_fn is not None and probe_sink is not None:
       probe_sink(np.asarray(samples))

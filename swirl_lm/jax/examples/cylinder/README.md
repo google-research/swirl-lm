@@ -55,7 +55,8 @@ cannot drift between the script and the case.
 
 ## Running across several nodes
 
-More than one node needs one process per GPU, and those processes have to
+Multi-node runs use multiple processes (either one process per GPU or one
+process per node holding all of its GPUs), and those processes have to
 join into a single job before any of them touches a device. `cylinder_main.py`
 joins on startup, so the launcher only has to start the tasks under `srun`,
 which is what lets `jax.distributed.initialize()` find its peers.
@@ -132,7 +133,7 @@ fi
 ROOT="$(cd "${HERE}/../../../.." && pwd)"
 
 export JAX_PLATFORMS=cuda
-export PYTHONPATH="${ROOT}:${PYTHONPATH:-}"
+export PYTHONPATH="${ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
 
 # The pip `nvidia-*-cu12` wheels ship their own CUDA; let them own it.
 module unload cudatoolkit 2>/dev/null || true
@@ -147,7 +148,7 @@ module unload cudatoolkit 2>/dev/null || true
 NCCL_PLUGIN_DIR="${NCCL_PLUGIN_DIR:-}"
 if [[ -n "${NCCL_PLUGIN_DIR}" ]]; then
   if compgen -G "${NCCL_PLUGIN_DIR}/libnccl-net*.so" >/dev/null; then
-    export LD_LIBRARY_PATH="${NCCL_PLUGIN_DIR}:${LD_LIBRARY_PATH:-}"
+    export LD_LIBRARY_PATH="${NCCL_PLUGIN_DIR}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
     export NCCL_NET="AWS Libfabric"
     export NCCL_NET_GDR_LEVEL=LOC
     export NCCL_CROSS_NIC=2
@@ -171,7 +172,8 @@ export CXI_FORK_SAFE=1
 export CXI_FORK_SAFE_HP=1
 
 # ---------------------------------------------------------------------------
-# Case setup. The runner uses the conjugate gradient config by default.
+# Case setup. `run_cylinder.sh` defaults to the conjugate gradient config;
+# this script overrides that with the multigrid one below.
 # `cores_x/cores_y/cores_z` can be changed in the config file. Use absolute
 # paths only. 40 cycles of 200 steps is the measured
 # reference: 8000 steps, whose second half gives the 4000 Strouhal samples.

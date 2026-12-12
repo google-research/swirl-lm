@@ -195,8 +195,10 @@ class RenderTest(absltest.TestCase):
 
     expected_filename1 = _get_testdata_path('render.png')
     expected_filename2 = _get_testdata_path('render_3_10_6.png')
+    expected_filename3 = _get_testdata_path('render_3_11_2.png')
     self.assert_images_same(
-        output_path, [expected_filename1, expected_filename2]
+        output_path,
+        [expected_filename1, expected_filename2, expected_filename3],
     )
 
 

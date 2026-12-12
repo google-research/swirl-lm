@@ -95,6 +95,23 @@ _LOG_POISSON_RESIDUAL = flags.DEFINE_bool(
     'Report the pressure solve relative residual and the continuity ratio '
     'every sub-iteration. Costs one extra operator application per solve.',
 )
+_MULTIPROCESS = flags.DEFINE_boolean(
+    'multiprocess',
+    None,
+    'Whether to join a multi-process JAX cluster. Unset decides from the '
+    'launcher environment; --nomultiprocess forces a single-process run.',
+)
+_PROFILE_DIR = flags.DEFINE_string(
+    'profile_dir',
+    None,
+    'If set, writes a profiler trace of one cycle to this directory.',
+)
+_PROFILE_CYCLE = flags.DEFINE_integer(
+    'profile_cycle',
+    1,
+    'The cycle to trace when --profile_dir is set. Not cycle 0, which '
+    'compiles the step function.',
+)
 
 FLAGS = flags.FLAGS
 
@@ -156,7 +173,7 @@ def _check_device_count(case: cylinder_pb2.CylinderCase) -> None:
 def main(_):
   # Before anything that touches the XLA backend, `_check_device_count`
   # included -- otherwise each node would see only its own GPUs.
-  distribution.initialize()
+  distribution.initialize(multiprocess=_MULTIPROCESS.value)
 
   case = _make_case()
   _check_device_count(case)
@@ -187,6 +204,8 @@ def main(_):
       checkpoint_interval=_CHECKPOINT_INTERVAL.value,
       probe_fn=simulation.probe_fn(mesh),
       probe_sink=record.append,
+      profile_dir=_PROFILE_DIR.value,
+      profile_cycle=_PROFILE_CYCLE.value,
   )
   signal = np.concatenate(record) if record else np.zeros(0)
 

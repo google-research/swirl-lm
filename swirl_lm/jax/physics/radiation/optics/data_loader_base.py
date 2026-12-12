@@ -34,6 +34,10 @@ JAX port of `swirl_lm.physics.radiation.optics.data_loader_base`.
 import abc
 import dataclasses
 import os
+import stat
+import tempfile
+from typing import ClassVar
+import uuid
 
 from etils import epath
 import jax
@@ -50,7 +54,7 @@ DimensionMap = dict[str, int]
 class DataLoaderBase(metaclass=abc.ABCMeta):
   """Generic data loader that reads a .nc file and constructs JAX arrays."""
 
-  _NETCDF_DATA_DIR = '/tmp/netcdf/data'
+  _NETCDF_DATA_DIR: ClassVar[str | None] = None
 
   @classmethod
   def _create_index(cls, name_arr: list[str]) -> dict[str, int]:
@@ -58,23 +62,70 @@ class DataLoaderBase(metaclass=abc.ABCMeta):
     return {name: idx for idx, name in enumerate(name_arr)}
 
   @classmethod
+  def _get_cache_dir(cls) -> str:
+    """Returns a private per-user cache directory, verifying ownership."""
+    if cls._NETCDF_DATA_DIR is not None:
+      cache_dir = cls._NETCDF_DATA_DIR
+    else:
+      uid = os.getuid() if hasattr(os, 'getuid') else 'user'
+      cache_dir = os.path.join(tempfile.gettempdir(), f'swirl_lm_netcdf_{uid}')
+    if os.path.islink(cache_dir):
+      raise ValueError(
+          f'NetCDF cache path {cache_dir} must not be a symlink.'
+      )
+    # `exist_ok`: with several processes on one node the loser of the race
+    # arrives after the winner has created the directory.
+    os.makedirs(cache_dir, mode=0o700, exist_ok=True)
+    st = os.lstat(cache_dir)
+    if not stat.S_ISDIR(st.st_mode):
+      raise ValueError(
+          f'NetCDF cache path {cache_dir} is not a real directory.'
+      )
+    if hasattr(os, 'getuid') and st.st_uid != os.getuid():
+      raise PermissionError(
+          f'NetCDF cache directory {cache_dir} is not owned by the current '
+          'user.'
+      )
+    if stat.S_IMODE(st.st_mode) & 0o077:
+      os.chmod(cache_dir, 0o700)
+    return cache_dir
+
+  @classmethod
   def _create_local_file(cls, cns_file_path: str) -> str:
     """Copies remote files locally so they can be ingested by netCDF reader."""
-    # Create local directory. `exist_ok` rather than the bare `makedirs` the
-    # branch implies: with several processes on one node the loser of the race
-    # arrives after the winner has created it.
-    if os.path.exists(cls._NETCDF_DATA_DIR):
-      assert os.path.isdir(cls._NETCDF_DATA_DIR)
-    else:
-      os.makedirs(cls._NETCDF_DATA_DIR, exist_ok=True)
-    local_filename = os.path.join(
-        cls._NETCDF_DATA_DIR, os.path.basename(cns_file_path)
-    )
-    # Copy the file from remote location if not already present.
-    if os.path.exists(local_filename):
-      assert os.path.isfile(local_filename)
-    else:
-      epath.Path(cns_file_path).copy(local_filename)
+    cache_dir = cls._get_cache_dir()
+    basename = os.path.basename(cns_file_path)
+    if not basename or basename in ('.', '..'):
+      raise ValueError(f'Invalid remote file path: {cns_file_path!r}')
+    local_filename = os.path.join(cache_dir, basename)
+    try:
+      local_st = os.lstat(local_filename)
+    except FileNotFoundError:
+      local_st = None
+    if local_st is not None:
+      if not stat.S_ISREG(local_st.st_mode):
+        raise ValueError(
+            f'{local_filename} exists but is not a regular file.'
+        )
+      if hasattr(os, 'getuid') and local_st.st_uid != os.getuid():
+        raise PermissionError(
+            f'{local_filename} is not owned by the current user.'
+        )
+      return local_filename
+    # Copy the file from the remote location. Processes on one node race here
+    # too, so each copies to a name of its own and renames it into place. The
+    # rename is atomic: no reader sees a partial file, and when two processes
+    # both copy, the later rename replaces the file with identical content.
+    tmp_filename = f'{local_filename}.{uuid.uuid4().hex}.tmp'
+    try:
+      epath.Path(cns_file_path).copy(tmp_filename)
+      os.replace(tmp_filename, local_filename)
+    except Exception:
+      try:
+        os.unlink(tmp_filename)
+      except OSError:
+        pass
+      raise
     return local_filename
 
   @classmethod

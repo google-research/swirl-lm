@@ -221,7 +221,7 @@ def save(
   # In a multi-process job every process holds the same gathered data; only
   # one of them may write to the store.
   if jax.process_index() == 0:
-    # Every process returned from gather
+    # Reaching this line means the gather above completed on every process.
     logging.info('Gathered %d field(s), writing %s', len(data_vars), path)
     ds = xr.Dataset(data_vars)
     ds.attrs['format_version'] = FORMAT_VERSION

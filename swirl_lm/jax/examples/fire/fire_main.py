@@ -50,6 +50,12 @@ _CHECKPOINT_INTERVAL = flags.DEFINE_integer(
     10,
     'interval at which to write solution.',
 )
+_MULTIPROCESS = flags.DEFINE_boolean(
+    'multiprocess',
+    None,
+    'Whether to join a multi-process JAX cluster. Unset decides from the '
+    'launcher environment; --nomultiprocess forces a single-process run.',
+)
 
 FLAGS = flags.FLAGS
 
@@ -68,7 +74,7 @@ def _make_params() -> parameters_lib.SwirlLMParameters:
 def main(_):
   # Before anything that touches the XLA backend, so a multi-node job sees
   # every GPU rather than only its own.
-  distribution.initialize()
+  distribution.initialize(multiprocess=_MULTIPROCESS.value)
 
   params = _make_params()
 

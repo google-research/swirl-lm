@@ -11,12 +11,31 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Joins a multi-process JAX cluster, so a run can span more than one node.
 
 JAX is multi-controller: every node runs this same program, and
 `jax.distributed.initialize` is how those peers rendezvous and agree on one
 global device list rather than each process seeing only its own GPUs which
 would run two independent simulations.
+
+Platform note: the launcher detection below is specific to HPC clusters whose
+jobs are started by Slurm (`srun`), Open MPI or a PMI-based `mpirun`, for
+example NERSC Perlmutter. On any other platform none of these variables is set
+and `initialize()` is a no-op.
 
 Encapsulated here because it is a process-global, once-only side effect that
 has to precede every call touching the XLA backend (`jax.devices` and
@@ -32,25 +51,34 @@ import os
 from absl import logging
 import jax
 
+
 # Launcher variables carrying the process count. JAX detects the launchers
 # themselves. If any of these variables is set, `jax.distributed.initialize()`
 # needs to run. Else the environment is outside a cluster and/or a single-
-# process run.
+# process run. All of them are platform-specific: they exist only under the
+# HPC launcher named next to each.
 _PROCESS_COUNT_VARS = (
+    # Slurm (`srun` / `sbatch`).
     'SLURM_NTASKS',
     'SLURM_NPROCS',
+    # Open MPI (`mpirun`).
     'OMPI_COMM_WORLD_SIZE',
+    # PMI-based launchers (e.g. MPICH's Hydra).
     'PMI_SIZE',
 )
 
 # Forces multi-process on ('1') or off ('0'), bypassing detection. A hung
 # start is ambiguous between the rendezvous and the job itself, and setting
-# this to 0 separates the two.
+# this to 0 separates the two. The `multiprocess` argument of `initialize`
+# takes precedence over this variable.
 _OVERRIDE_VAR = 'SWIRL_LM_MULTIPROCESS'
 
 
 def _local_device_ids() -> list[int] | None:
   """Devices this process claims, or None to leave the choice to JAX.
+
+  Slurm-specific: every variable read here is set by Slurm only, so on any
+  other platform this returns None.
 
   JAX pins a detected Slurm task to `[SLURM_LOCALID]`, which idles every GPU
   but one when a node runs a single task. Claiming the node's full list
@@ -59,7 +87,11 @@ def _local_device_ids() -> list[int] | None:
 
   Read from the environment, since any call that would enumerate devices
   initializes the backend and so cannot precede `initialize`.
+
+  Returns:
+    A list of device ids, or None to leave the choice to JAX.
   """
+  # Slurm-only variables: a missing one means this is not a Slurm job.
   try:
     tasks = int(os.environ['SLURM_NTASKS'])
     nodes = int(os.environ['SLURM_NNODES'])
@@ -88,20 +120,32 @@ def launcher_process_count() -> int:
   return 1
 
 
-def initialize() -> None:
+def initialize(multiprocess: bool | None = None) -> None:
   """Joins the cluster, if this process was launched as part of one.
 
   Idempotent, and a no-op outside a multi-process launch, so entry points can
   call it unconditionally.
+
+  Args:
+    multiprocess: True joins a cluster and False stays single-process, both
+      regardless of the environment. None, the default, decides from the
+      environment: the `SWIRL_LM_MULTIPROCESS` override if it is set to 0 or
+      1, else the launcher's process count.
+
+  Raises:
+    RuntimeError: If the cluster cannot be joined.
   """
   if jax.distributed.is_initialized():
     return
 
-  override = os.environ.get(_OVERRIDE_VAR)
-  if override == '0':
-    logging.info('%s=0, staying single-process.', _OVERRIDE_VAR)
-    return
-  if override != '1' and launcher_process_count() <= 1:
+  if multiprocess is None:
+    override = os.environ.get(_OVERRIDE_VAR)
+    if override in ('0', '1'):
+      logging.info('%s=%s overrides the launcher.', _OVERRIDE_VAR, override)
+      multiprocess = override == '1'
+    else:
+      multiprocess = launcher_process_count() > 1
+  if not multiprocess:
     return
 
   # The coordinator address, the process count and this process's id are all
@@ -116,7 +160,17 @@ def initialize() -> None:
         'SLURM_LOCALID names.',
         local_device_ids,
     )
-  jax.distributed.initialize(local_device_ids=local_device_ids)
+  try:
+    jax.distributed.initialize(local_device_ids=local_device_ids)
+  except (ValueError, RuntimeError) as e:
+    raise RuntimeError(
+        'Could not join a multi-process JAX cluster. Either the environment '
+        'announces several processes although this one was not started '
+        'through the launcher (for example `python` rather than '
+        '`srun python` inside a Slurm allocation), or JAX does not detect '
+        f'this launcher. Pass `multiprocess=False` or set {_OVERRIDE_VAR}=0 '
+        'to run single-process.'
+    ) from e
 
   logging.info(
       'Joined cluster as process %d of %d, holding %d of %d %s devices.',
